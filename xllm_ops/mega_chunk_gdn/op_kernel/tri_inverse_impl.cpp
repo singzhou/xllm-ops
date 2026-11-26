@@ -66,6 +66,72 @@ AICORE inline BSNDVarlenTileInfo GetBSNDVarlenTileInfoFromCuSeqlens(uint32_t til
     }
 }
 
+#if defined(__DAV_C220_VEC__)
+// Compute each unit-lower diagonal block by FP32 forward substitution.
+// Rounding a completed inverse block is safe even when a BF16 power series
+// would lose the cancellation between much larger intermediate terms.
+template <uint32_t MatrixSize>
+AICORE inline void PrepareBf16InverseDiagonal(
+    __gm__ bfloat16_t *out, __gm__ bfloat16_t *in, uint32_t num_matrices,
+    uint32_t num_heads, __gm__ int32_t *cu_seqlens)
+{
+    constexpr uint32_t DiagonalSize = 16;
+    constexpr uint32_t DiagonalElements = DiagonalSize * DiagonalSize;
+    constexpr uint32_t VectorLanesPerCube = 2;
+    const uint32_t row_stride = num_heads * MatrixSize;
+    // Each row of a 16-column BF16 block is one 32-byte DMA burst.
+    const auto gm_gap = static_cast<uint16_t>(row_stride / DiagonalSize - 1);
+    const uint32_t lane = VectorLanesPerCube * get_block_idx() + get_subblockid();
+    const uint32_t lane_count = VectorLanesPerCube * get_block_num();
+
+    AscendC::TPipe pipe;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> bf16_buffer, coeff_buffer, inverse_buffer;
+    pipe.InitBuffer(bf16_buffer, DiagonalElements * sizeof(bfloat16_t));
+    pipe.InitBuffer(coeff_buffer, DiagonalElements * sizeof(float));
+    pipe.InitBuffer(inverse_buffer, DiagonalElements * sizeof(float));
+    auto bf16_tile = bf16_buffer.Get<bfloat16_t>();
+    auto coeff = coeff_buffer.Get<float>();
+    auto inverse = inverse_buffer.Get<float>();
+
+    AscendC::GlobalTensor<bfloat16_t> input, output;
+    input.SetGlobalBuffer(in);
+    output.SetGlobalBuffer(out);
+    for (uint32_t tile = lane; tile < num_matrices; tile += lane_count) {
+        const auto info = GetBSNDVarlenTileInfoFromCuSeqlens(tile, num_heads, MatrixSize, cu_seqlens);
+        for (uint32_t start = 0; start < info.valid_size; start += DiagonalSize) {
+            const auto rows = static_cast<uint16_t>(min(DiagonalSize, info.valid_size - start));
+            const uint32_t offset = info.bsnd_offset + start * (row_stride + 1);
+            AscendC::DataCopy(bf16_tile, input[offset], AscendC::DataCopyParams(rows, 1, gm_gap, 0));
+            set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+            wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+            AscendC::Cast(coeff, bf16_tile, AscendC::RoundMode::CAST_NONE, rows * DiagonalSize);
+            AscendC::Duplicate(inverse, 0.0f, rows * DiagonalSize);
+            set_flag(PIPE_V, PIPE_S, EVENT_ID0);
+            wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
+            for (uint32_t row = 0; row < rows; ++row) {
+                inverse.SetValue(row * (DiagonalSize + 1), 1.0f);
+            }
+            set_flag(PIPE_S, PIPE_V, EVENT_ID0);
+            wait_flag(PIPE_S, PIPE_V, EVENT_ID0);
+            for (uint32_t row = 1; row < rows; ++row) {
+                const uint32_t dest = row * DiagonalSize;
+                for (uint32_t prev = 0; prev < row; ++prev) {
+                    const float scale = -coeff.GetValue(dest + prev);
+                    AscendC::Axpy(inverse[dest], inverse[prev * DiagonalSize], scale, DiagonalSize);
+                    pipe_barrier(PIPE_V);
+                }
+            }
+            AscendC::Cast(bf16_tile, inverse, AscendC::RoundMode::CAST_RINT, rows * DiagonalSize);
+            set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+            wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+            AscendC::DataCopy(output[offset], bf16_tile, AscendC::DataCopyParams(rows, 1, 0, gm_gap));
+            set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+            wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+        }
+    }
+}
+#endif
+
 /*
  * @brief: Takes as input two matrices of size MatrixSize * MatrixSize each.
  * The src matrix lies in L1, while the dst matrix lies either in L0A or L0B.
@@ -246,7 +312,7 @@ AICORE inline void PrepareAuxiliaryMatrices(TileL1AB I_neg_l1_tile, TileL1AB Zer
  * @param tile_id Index of the current tile (used for sync).
  */
 template <typename InputT, typename TileL1AB, typename TileL0A, typename TileL0B, typename TileL0C, uint32_t MatrixSize,
-          uint32_t FractalSize, uint32_t NumTilesPerCubeIter>
+          uint32_t FractalSize, uint32_t NumTilesPerCubeIter, bool PrecomputedDiagonal = false>
 AICORE inline void InvertSingleTile(TileL1AB X_l1_tile, TileL1AB I_l1_tile, TileL1AB I_neg_l1_tile,
                                     TileL1AB M_neg_l1_tile, TileL1AB Zero_l1_tile, TileL1AB Y_l1_tile,
                                     TileL0A *a_l0_tile, TileL0B *b_l0_tile, TileL0C *c_l0_tile, const uint32_t tile_id,
@@ -256,147 +322,158 @@ AICORE inline void InvertSingleTile(TileL1AB X_l1_tile, TileL1AB I_l1_tile, Tile
     const event_t event_0 = static_cast<event_t>(tile_id);
     const event_t event_1 = static_cast<event_t>(tile_id + NumTilesPerCubeIter);
 
-    if (!use_precomputed_m_neg) {
-        TMOV(b_l0_tile[0], Y_l1_tile);      // b_l0[0] contains M
-        TMOV(a_l0_tile[0], I_neg_l1_tile);  // a_l0[0] contains I_neg
-        set_flag(PIPE_MTE1, PIPE_M, event_0);
-    }
-    TMOV(a_l0_tile[1], Zero_l1_tile);
-    TMOV(b_l0_tile[1], Zero_l1_tile);
-    set_flag(PIPE_MTE1, PIPE_M, event_1);
-    wait_flag(PIPE_MTE1, PIPE_M, event_1);
-    set_flag(PIPE_M, PIPE_MTE1, event_1);
-    wait_flag(PIPE_M, PIPE_MTE1, event_1);
-    CopyDiagonalFractalsL1ToL0<InputT, FractalSize, MatrixSize>(Y_l1_tile, a_l0_tile[1]);  // a_l0[1] = diag_fractals(M)
-    CopyDiagonalFractalsL1ToL0<InputT, FractalSize, MatrixSize>(Y_l1_tile, b_l0_tile[1]);  // b_l0[1] = diag_fractals(M)
-    set_flag(PIPE_MTE1, PIPE_M, event_1);
-
-    if (!use_precomputed_m_neg) {
-        /* First Matmul: event_0 */
-        wait_flag(PIPE_MTE1, PIPE_M, event_0);
-        TMATMUL(c_l0_tile[0], a_l0_tile[0],
-                b_l0_tile[0]);  // c_l0[0] contains M_neg
-        set_flag(PIPE_M, PIPE_FIX, event_0);
-        set_flag(PIPE_M, PIPE_MTE1, event_0);
-
-        wait_flag(PIPE_M, PIPE_FIX, event_0);
-        TMOV(M_neg_l1_tile, c_l0_tile[0]);
-        set_flag(PIPE_FIX, PIPE_M, event_0);
-    } else {
-        set_flag(PIPE_M, PIPE_MTE1, event_0);
-        set_flag(PIPE_FIX, PIPE_M, event_0);
-    }
-
-    /* Second Matmul: event_1 */
-    wait_flag(PIPE_MTE1, PIPE_M, event_1);
-    set_flag(PIPE_MTE1, PIPE_M, event_1);
-    TMATMUL(c_l0_tile[1], a_l0_tile[1],
-            b_l0_tile[1]);  // c_l0[1] contains diag_fractals(M)^2
-    set_flag(PIPE_M, PIPE_FIX, event_1);
-    wait_flag(PIPE_M, PIPE_FIX, event_1);
-    TMOV(Y_l1_tile,
-         c_l0_tile[1]);  // Y_l1 now contains diag_fractals(M)^2
-    set_flag(PIPE_FIX, PIPE_M, event_1);
-    wait_flag(PIPE_FIX, PIPE_M, event_1);
-
-    /* Third Matmul: event_0*/
-    wait_flag(PIPE_M, PIPE_MTE1, event_0);
-    if (use_precomputed_m_neg) {
-        TMOV(b_l0_tile[0], I_l1_tile);
-        TMOV(a_l0_tile[0], I_l1_tile);
-    } else {
-        TMOV(b_l0_tile[0], I_neg_l1_tile);
+    if constexpr (PrecomputedDiagonal) {
+        // X already holds the completed diagonal blocks from the vector core.
         TMOV(a_l0_tile[0], I_neg_l1_tile);
-    }
-    set_flag(PIPE_MTE1, PIPE_M, event_0);
-
-    wait_flag(PIPE_MTE1, PIPE_M, event_0);
-    wait_flag(PIPE_FIX, PIPE_M, event_0);
-    wait_flag(PIPE_MTE1, PIPE_M, event_1);
-    TMATMUL(c_l0_tile[0], a_l0_tile[1],
-            b_l0_tile[0]);  // c_l0[0] = diag_fractals(M_neg)
-    set_flag(PIPE_M, PIPE_FIX, event_0);
-    wait_flag(PIPE_M, PIPE_FIX, event_0);
-    set_flag(PIPE_FIX, PIPE_M, event_0);
-    wait_flag(PIPE_FIX, PIPE_M, event_0);
-
-    TMATMUL_ACC(c_l0_tile[0], c_l0_tile[0], a_l0_tile[0],
-                b_l0_tile[0]);  // c_l0[0] has I-diag_fractals(M)
-    set_flag(PIPE_M, PIPE_FIX, event_1);
-    wait_flag(PIPE_M, PIPE_FIX, event_1);
-    TMOV(X_l1_tile, c_l0_tile[0]);  // X_l1 now contains I-diag_fractals(M)
-
-    /*
-     * Inv Trick part:
-     * X = I - M
-     * Y = M
-     * block_size = 1
-     * while block_size < FractalSize / 2:
-     *     Y = Y @ Y
-     *     X = X + X @ Y
-     *     block_size *= 2
-     */
-    set_flag(PIPE_FIX, PIPE_M, event_0);   // store c
-    set_flag(PIPE_M, PIPE_MTE1, event_0);  // load matrices for matmuls
-    set_flag(PIPE_FIX, PIPE_MTE1, event_0);
-    set_flag(PIPE_FIX, PIPE_M, event_1);     // only for update Y
-    set_flag(PIPE_M, PIPE_MTE1, event_1);    // only for update Y
-    set_flag(PIPE_FIX, PIPE_MTE1, event_1);  // only for update Y
-    for (uint32_t block_size = 1; block_size < FractalSize / 2; block_size *= 2) {
-        wait_flag(PIPE_M, PIPE_MTE1, event_0);
-        TMOV(b_l0_tile[0], I_l1_tile);
-        wait_flag(PIPE_FIX, PIPE_MTE1, event_0);
-        TMOV(a_l0_tile[0], X_l1_tile);
-        set_flag(PIPE_MTE1, PIPE_M, event_0);
-
-        wait_flag(PIPE_FIX, PIPE_MTE1, event_1);
-        TMOV(b_l0_tile[1], Y_l1_tile);
+        TMOV(b_l0_tile[0], Y_l1_tile);
+        pipe_barrier(PIPE_ALL);
+        TMATMUL(c_l0_tile[0], a_l0_tile[0], b_l0_tile[0]);
+        pipe_barrier(PIPE_ALL);
+        TMOV(M_neg_l1_tile, c_l0_tile[0]);
+        pipe_barrier(PIPE_ALL);
+    } else {
+        if (!use_precomputed_m_neg) {
+            TMOV(b_l0_tile[0], Y_l1_tile);      // b_l0[0] contains M
+            TMOV(a_l0_tile[0], I_neg_l1_tile);  // a_l0[0] contains I_neg
+            set_flag(PIPE_MTE1, PIPE_M, event_0);
+        }
+        TMOV(a_l0_tile[1], Zero_l1_tile);
+        TMOV(b_l0_tile[1], Zero_l1_tile);
+        set_flag(PIPE_MTE1, PIPE_M, event_1);
+        wait_flag(PIPE_MTE1, PIPE_M, event_1);
+        set_flag(PIPE_M, PIPE_MTE1, event_1);
+        wait_flag(PIPE_M, PIPE_MTE1, event_1);
+        CopyDiagonalFractalsL1ToL0<InputT, FractalSize, MatrixSize>(Y_l1_tile, a_l0_tile[1]);  // a_l0[1] = diag_fractals(M)
+        CopyDiagonalFractalsL1ToL0<InputT, FractalSize, MatrixSize>(Y_l1_tile, b_l0_tile[1]);  // b_l0[1] = diag_fractals(M)
         set_flag(PIPE_MTE1, PIPE_M, event_1);
 
-        wait_flag(PIPE_FIX, PIPE_M, event_0);               // from previous iter
-        wait_flag(PIPE_MTE1, PIPE_M, event_0);              // from loading a_l0[0], b_l0[0]
-        TMATMUL(c_l0_tile[0], a_l0_tile[0], b_l0_tile[0]);  // c_l0[0] contains X
+        if (!use_precomputed_m_neg) {
+            /* First Matmul: event_0 */
+            wait_flag(PIPE_MTE1, PIPE_M, event_0);
+            TMATMUL(c_l0_tile[0], a_l0_tile[0],
+                    b_l0_tile[0]);  // c_l0[0] contains M_neg
+            set_flag(PIPE_M, PIPE_FIX, event_0);
+            set_flag(PIPE_M, PIPE_MTE1, event_0);
+
+            wait_flag(PIPE_M, PIPE_FIX, event_0);
+            TMOV(M_neg_l1_tile, c_l0_tile[0]);
+            set_flag(PIPE_FIX, PIPE_M, event_0);
+        } else {
+            set_flag(PIPE_M, PIPE_MTE1, event_0);
+            set_flag(PIPE_FIX, PIPE_M, event_0);
+        }
+
+        /* Second Matmul: event_1 */
+        wait_flag(PIPE_MTE1, PIPE_M, event_1);
+        set_flag(PIPE_MTE1, PIPE_M, event_1);
+        TMATMUL(c_l0_tile[1], a_l0_tile[1],
+                b_l0_tile[1]);  // c_l0[1] contains diag_fractals(M)^2
+        set_flag(PIPE_M, PIPE_FIX, event_1);
+        wait_flag(PIPE_M, PIPE_FIX, event_1);
+        TMOV(Y_l1_tile,
+             c_l0_tile[1]);  // Y_l1 now contains diag_fractals(M)^2
+        set_flag(PIPE_FIX, PIPE_M, event_1);
+        wait_flag(PIPE_FIX, PIPE_M, event_1);
+
+        /* Third Matmul: event_0*/
+        wait_flag(PIPE_M, PIPE_MTE1, event_0);
+        if (use_precomputed_m_neg) {
+            TMOV(b_l0_tile[0], I_l1_tile);
+            TMOV(a_l0_tile[0], I_l1_tile);
+        } else {
+            TMOV(b_l0_tile[0], I_neg_l1_tile);
+            TMOV(a_l0_tile[0], I_neg_l1_tile);
+        }
+        set_flag(PIPE_MTE1, PIPE_M, event_0);
+
+        wait_flag(PIPE_MTE1, PIPE_M, event_0);
+        wait_flag(PIPE_FIX, PIPE_M, event_0);
+        wait_flag(PIPE_MTE1, PIPE_M, event_1);
+        TMATMUL(c_l0_tile[0], a_l0_tile[1],
+                b_l0_tile[0]);  // c_l0[0] = diag_fractals(M_neg)
         set_flag(PIPE_M, PIPE_FIX, event_0);
         wait_flag(PIPE_M, PIPE_FIX, event_0);
         set_flag(PIPE_FIX, PIPE_M, event_0);
         wait_flag(PIPE_FIX, PIPE_M, event_0);
 
-        if (block_size < FractalSize / 4) {         // Update Y except in last iteration
-            wait_flag(PIPE_M, PIPE_MTE1, event_1);  // from previous iter
-            TMOV(a_l0_tile[1], Y_l1_tile);
-            wait_flag(PIPE_MTE1, PIPE_M, event_1);
-            set_flag(PIPE_MTE1, PIPE_M, event_1);
-
-            wait_flag(PIPE_MTE1, PIPE_M, event_1);
-            wait_flag(PIPE_FIX, PIPE_M, event_1);  // from previous iter
-            TMATMUL(c_l0_tile[1], a_l0_tile[1], b_l0_tile[1]);
-            set_flag(PIPE_M, PIPE_MTE1, event_1);  // for next iter
-            set_flag(PIPE_M, PIPE_FIX, event_1);
-            set_flag(PIPE_MTE1, PIPE_M, event_1);
-
-            wait_flag(PIPE_M, PIPE_FIX, event_1);
-            TMOV(Y_l1_tile, c_l0_tile[1]);
-            set_flag(PIPE_FIX, PIPE_M, event_1);  // for next iter
-        }
-        set_flag(PIPE_FIX, PIPE_MTE1, event_1);  // for next iter
-
-        wait_flag(PIPE_MTE1, PIPE_M, event_1);
         TMATMUL_ACC(c_l0_tile[0], c_l0_tile[0], a_l0_tile[0],
-                    b_l0_tile[1]);  // c_l0[0] has X + X @ Y
-        set_flag(PIPE_M, PIPE_MTE1, event_0);
-        set_flag(PIPE_M, PIPE_FIX, event_0);
+                    b_l0_tile[0]);  // c_l0[0] has I-diag_fractals(M)
+        set_flag(PIPE_M, PIPE_FIX, event_1);
+        wait_flag(PIPE_M, PIPE_FIX, event_1);
+        TMOV(X_l1_tile, c_l0_tile[0]);  // X_l1 now contains I-diag_fractals(M)
 
-        wait_flag(PIPE_M, PIPE_FIX, event_0);
-        TMOV(X_l1_tile, c_l0_tile[0]);
-        set_flag(PIPE_FIX, PIPE_M, event_0);     // for next iter
-        set_flag(PIPE_FIX, PIPE_MTE1, event_0);  // for next iter
+        /*
+         * Inv Trick part:
+         * X = I - M
+         * Y = M
+         * block_size = 1
+         * while block_size < FractalSize / 2:
+         *     Y = Y @ Y
+         *     X = X + X @ Y
+         *     block_size *= 2
+         */
+        set_flag(PIPE_FIX, PIPE_M, event_0);   // store c
+        set_flag(PIPE_M, PIPE_MTE1, event_0);  // load matrices for matmuls
+        set_flag(PIPE_FIX, PIPE_MTE1, event_0);
+        set_flag(PIPE_FIX, PIPE_M, event_1);     // only for update Y
+        set_flag(PIPE_M, PIPE_MTE1, event_1);    // only for update Y
+        set_flag(PIPE_FIX, PIPE_MTE1, event_1);  // only for update Y
+        for (uint32_t block_size = 1; block_size < FractalSize / 2; block_size *= 2) {
+            wait_flag(PIPE_M, PIPE_MTE1, event_0);
+            TMOV(b_l0_tile[0], I_l1_tile);
+            wait_flag(PIPE_FIX, PIPE_MTE1, event_0);
+            TMOV(a_l0_tile[0], X_l1_tile);
+            set_flag(PIPE_MTE1, PIPE_M, event_0);
+
+            wait_flag(PIPE_FIX, PIPE_MTE1, event_1);
+            TMOV(b_l0_tile[1], Y_l1_tile);
+            set_flag(PIPE_MTE1, PIPE_M, event_1);
+
+            wait_flag(PIPE_FIX, PIPE_M, event_0);               // from previous iter
+            wait_flag(PIPE_MTE1, PIPE_M, event_0);              // from loading a_l0[0], b_l0[0]
+            TMATMUL(c_l0_tile[0], a_l0_tile[0], b_l0_tile[0]);  // c_l0[0] contains X
+            set_flag(PIPE_M, PIPE_FIX, event_0);
+            wait_flag(PIPE_M, PIPE_FIX, event_0);
+            set_flag(PIPE_FIX, PIPE_M, event_0);
+            wait_flag(PIPE_FIX, PIPE_M, event_0);
+
+            if (block_size < FractalSize / 4) {         // Update Y except in last iteration
+                wait_flag(PIPE_M, PIPE_MTE1, event_1);  // from previous iter
+                TMOV(a_l0_tile[1], Y_l1_tile);
+                wait_flag(PIPE_MTE1, PIPE_M, event_1);
+                set_flag(PIPE_MTE1, PIPE_M, event_1);
+
+                wait_flag(PIPE_MTE1, PIPE_M, event_1);
+                wait_flag(PIPE_FIX, PIPE_M, event_1);  // from previous iter
+                TMATMUL(c_l0_tile[1], a_l0_tile[1], b_l0_tile[1]);
+                set_flag(PIPE_M, PIPE_MTE1, event_1);  // for next iter
+                set_flag(PIPE_M, PIPE_FIX, event_1);
+                set_flag(PIPE_MTE1, PIPE_M, event_1);
+
+                wait_flag(PIPE_M, PIPE_FIX, event_1);
+                TMOV(Y_l1_tile, c_l0_tile[1]);
+                set_flag(PIPE_FIX, PIPE_M, event_1);  // for next iter
+            }
+            set_flag(PIPE_FIX, PIPE_MTE1, event_1);  // for next iter
+
+            wait_flag(PIPE_MTE1, PIPE_M, event_1);
+            TMATMUL_ACC(c_l0_tile[0], c_l0_tile[0], a_l0_tile[0],
+                        b_l0_tile[1]);  // c_l0[0] has X + X @ Y
+            set_flag(PIPE_M, PIPE_MTE1, event_0);
+            set_flag(PIPE_M, PIPE_FIX, event_0);
+
+            wait_flag(PIPE_M, PIPE_FIX, event_0);
+            TMOV(X_l1_tile, c_l0_tile[0]);
+            set_flag(PIPE_FIX, PIPE_M, event_0);     // for next iter
+            set_flag(PIPE_FIX, PIPE_MTE1, event_0);  // for next iter
+        }
+        wait_flag(PIPE_FIX, PIPE_MTE1, event_1);  // only for update Y
+        wait_flag(PIPE_M, PIPE_MTE1, event_1);    // only for update Y
+        wait_flag(PIPE_FIX, PIPE_M, event_1);     // only for update Y
+        wait_flag(PIPE_FIX, PIPE_MTE1, event_0);
+        wait_flag(PIPE_M, PIPE_MTE1, event_0);
+        wait_flag(PIPE_FIX, PIPE_M, event_0);
     }
-    wait_flag(PIPE_FIX, PIPE_MTE1, event_1);  // only for update Y
-    wait_flag(PIPE_M, PIPE_MTE1, event_1);    // only for update Y
-    wait_flag(PIPE_FIX, PIPE_M, event_1);     // only for update Y
-    wait_flag(PIPE_FIX, PIPE_MTE1, event_0);
-    wait_flag(PIPE_M, PIPE_MTE1, event_0);
-    wait_flag(PIPE_FIX, PIPE_M, event_0);
 
     /*
      * Unrolled recursion part:
@@ -812,7 +889,7 @@ AICORE inline void InvertTilesInterleavedBSND(
  */
 template <typename InputT, typename OutputT, uint32_t MatrixSize, uint32_t NumTilesPerCubeIter, bool IsBSND,
           typename StoreT = OutputT, bool WaitForKktReady = false,
-          bool PrecomputedAuxiliary = false>
+          bool PrecomputedAuxiliary = false, bool PrecomputedDiagonal = false>
 AICORE inline void TriInvRecUnrollKernel(__gm__ StoreT *M_inv, __gm__ InputT *M, __gm__ InputT *I_neg,
                                          uint32_t total_tiles, uint32_t num_bsnd_heads = 0,
                                          __gm__ int32_t *cu_seqlens = nullptr, uint32_t is_lower = 0,
@@ -1339,9 +1416,36 @@ AICORE inline void TriInvRecUnrollKernel(__gm__ StoreT *M_inv, __gm__ InputT *M,
                           static_cast<event_t>(tile_id));
             }
 
+            if constexpr (PrecomputedDiagonal) {
+                static_assert(IsBSND && NumTilesPerCubeIter == 1 && std::is_same_v<InputT, StoreT>);
+#if defined(MEGA_CHUNK_GDN_INTERLEAVED_SOLVE) || defined(MEGA_CHUNK_GDN_STREAMED_PAIR_SOLVE)
+                auto &diagonal = X_l1_tile[tile_id];
+#else
+                auto &diagonal = X_l1_tile;
+#endif
+                const uint32_t valid_size = bsnd_tile_valid_sizes[tile_id];
+                const int row_stride = static_cast<int>(MatrixSize * num_bsnd_heads);
+                auto *prepared = M_inv + bsnd_tile_offsets[tile_id];
+                if (valid_size < MatrixSize) {
+                    TileL1ABDynamic tail(valid_size, valid_size);
+                    TASSIGN(tail, reinterpret_cast<std::uintptr_t>(diagonal.data()));
+                    GlobalTileDynamicIn input(prepared, {1, 1, 1, static_cast<int>(valid_size),
+                                                        static_cast<int>(valid_size)}, {1, 1, 1, row_stride, 1});
+                    TLOAD(tail, input);
+                    set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+                    wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+                    TFILLPAD(tail, tail);
+                } else {
+                    GlobalTileIn input(prepared, {}, {row_stride});
+                    TLOAD(diagonal, input);
+                    set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+                    wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+                }
+            }
+
             InvertSingleTile<InputT, TileL1AB, TileL0A, TileL0B,
                              TileL0C, MatrixSize, FractalSize,
-                             NumTilesPerCubeIter>(
+                             NumTilesPerCubeIter, PrecomputedDiagonal>(
 #if defined(MEGA_CHUNK_GDN_INTERLEAVED_SOLVE) || \
     defined(MEGA_CHUNK_GDN_STREAMED_PAIR_SOLVE)
                 X_l1_tile[tile_id], I_l1_tile, I_neg_l1_tile,

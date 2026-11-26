@@ -255,6 +255,21 @@ def test_mega_chunk_gdn_supported_head_configs(num_value_heads, num_key_heads, c
     )
 
 
+def test_mega_chunk_gdn_bf16_correlated_keys():
+    cu_list = [0, 127, 256, 1280]
+    q, k, v, g, beta = _make_inputs(cu_list[-1], 12, 4, seed=71, dtype=torch.bfloat16)
+    # Near-collinear keys, weak decay and large beta stress the cancellation
+    # in the triangular inverse while the serial GDN state remains bounded.
+    k = k[:, :1].expand_as(k).contiguous()
+    g.fill_(-0.0015)
+    beta.fill_(0.98)
+
+    actual, actual_state = _run_mega(q, k, v, g, beta, cu_list, output_final_state=True)
+    expected, expected_state = _native_reference(q, k, v, g, beta, cu_list, output_final_state=True)
+    _assert_close("mega_bf16_correlated_output", actual, expected)
+    _assert_close("mega_bf16_correlated_state", actual_state, expected_state)
+
+
 def test_mega_chunk_gdn_prefill_warmup_h4_hg2_smoke():
     total_tokens = 8192
     q, k, v, g, beta = _make_inputs(total_tokens, 4, 2, seed=3)

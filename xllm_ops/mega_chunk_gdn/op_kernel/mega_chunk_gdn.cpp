@@ -788,10 +788,16 @@ AICORE inline void mega_kernel_impl(GM_ADDR q_ptr, GM_ADDR k_ptr, GM_ADDR v_ptr,
             batch_size, total_tokens, static_cast<uint32_t>(H),
             num_key_heads, num_matrices,
             reinterpret_cast<__gm__ int32_t *>(cu_seqlens_ptr));
+#if (defined(__DAV_C220_VEC__) || defined(__DAV_C220_CUBE__)) && !defined(MEGA_CHUNK_GDN_BLOCKED_SOLVE)
+    constexpr bool UseStableBf16Solve = C == 128 && std::is_same_v<ComputeT, bfloat16_t>;
+#else
+    constexpr bool UseStableBf16Solve = false;
+#endif
 #ifdef MEGA_CHUNK_GDN_BLOCKED_SOLVE
     constexpr bool CanPipelineKktSolve = false;
 #else
-    constexpr bool CanPipelineKktSolve = true;
+    // BF16 publishes the completed vector diagonals at a MIX stage barrier.
+    constexpr bool CanPipelineKktSolve = !UseStableBf16Solve;
 #endif
     const uint32_t kkt_solve_group_size =
         static_cast<uint32_t>(H) / num_key_heads;
@@ -832,7 +838,7 @@ AICORE inline void mega_kernel_impl(GM_ADDR q_ptr, GM_ADDR k_ptr, GM_ADDR v_ptr,
     GDN_STAGE_SYNC();
 
 #ifdef MEGA_CHUNK_GDN_PRECOMPUTED_M_NEG
-    const bool use_precomputed_m_neg = !reuse_group_kk;
+    const bool use_precomputed_m_neg = !reuse_group_kk && !UseStableBf16Solve;
 #else
     constexpr bool use_precomputed_m_neg = false;
 #endif
@@ -895,40 +901,70 @@ AICORE inline void mega_kernel_impl(GM_ADDR q_ptr, GM_ADDR k_ptr, GM_ADDR v_ptr,
 
     __gm__ ComputeT *wy_a_input_ptr =
         reinterpret_cast<__gm__ ComputeT *>(A_inv_ptr);
-#ifdef MEGA_CHUNK_GDN_BLOCKED_SOLVE
-    const bool use_blocked_solve =
-        batch_size >= 1 && cu_seqlens_ptr != nullptr && H > 0 &&
-        num_matrices >= static_cast<uint32_t>(H);
-    if (use_blocked_solve) {
-        mk_solve::runKernelTriInvBlocked64ResidentInplaceBSND<ComputeT>(
+    if constexpr (UseStableBf16Solve) {
+#if defined(__DAV_C220_VEC__)
+        // KKT no longer needs its shared KK cache in A_inv. Use those same
+        // matrix slots for the completed diagonals until Cube overwrites them.
+        mk_solve::PrepareBf16InverseDiagonal<C>(
+            reinterpret_cast<__gm__ bfloat16_t *>(A_inv_ptr),
+            reinterpret_cast<__gm__ bfloat16_t *>(A_ptr), num_matrices,
+            static_cast<uint32_t>(H),
+            reinterpret_cast<__gm__ int32_t *>(cu_seqlens_ptr));
+#endif
+        GDN_STAGE_SYNC();
+#if defined(__DAV_C220_CUBE__)
+        mk_solve::TriInvRecUnrollKernel<ComputeT, float, C, 1, true, ComputeT, false, false, true>(
+            reinterpret_cast<__gm__ ComputeT *>(A_inv_ptr),
             reinterpret_cast<__gm__ ComputeT *>(A_ptr),
             reinterpret_cast<__gm__ ComputeT *>(minus_id_ptr), num_matrices,
             static_cast<uint32_t>(H),
-            reinterpret_cast<__gm__ int32_t *>(cu_seqlens_ptr));
-        wy_a_input_ptr = reinterpret_cast<__gm__ ComputeT *>(A_ptr);
-    } else {
+            reinterpret_cast<__gm__ int32_t *>(cu_seqlens_ptr), 1);
 #endif
-        if constexpr (EnableKktSolvePipeline) {
-            if (use_kkt_solve_pipeline) {
-                const uint32_t group_size =
-                    static_cast<uint32_t>(H) / num_key_heads;
-                if (group_size == 2) {
-                    mega_solve_tril<true, 2>(
-                        reinterpret_cast<__gm__ ComputeT *>(A_inv_ptr),
-                        reinterpret_cast<__gm__ ComputeT *>(A_ptr),
-                        reinterpret_cast<__gm__ ComputeT *>(minus_id_ptr), C,
-                        num_matrices, H,
-                        reinterpret_cast<__gm__ int32_t *>(cu_seqlens_ptr),
-                        1, reinterpret_cast<__gm__ ComputeT *>(kkt_ws_ptr),
-                        use_precomputed_m_neg);
+    } else {
+#ifdef MEGA_CHUNK_GDN_BLOCKED_SOLVE
+        const bool use_blocked_solve =
+            batch_size >= 1 && cu_seqlens_ptr != nullptr && H > 0 &&
+            num_matrices >= static_cast<uint32_t>(H);
+        if (use_blocked_solve) {
+            mk_solve::runKernelTriInvBlocked64ResidentInplaceBSND<ComputeT>(
+                reinterpret_cast<__gm__ ComputeT *>(A_ptr),
+                reinterpret_cast<__gm__ ComputeT *>(minus_id_ptr), num_matrices,
+                static_cast<uint32_t>(H),
+                reinterpret_cast<__gm__ int32_t *>(cu_seqlens_ptr));
+            wy_a_input_ptr = reinterpret_cast<__gm__ ComputeT *>(A_ptr);
+        } else {
+#endif
+            if constexpr (EnableKktSolvePipeline) {
+                if (use_kkt_solve_pipeline) {
+                    const uint32_t group_size =
+                        static_cast<uint32_t>(H) / num_key_heads;
+                    if (group_size == 2) {
+                        mega_solve_tril<true, 2>(
+                            reinterpret_cast<__gm__ ComputeT *>(A_inv_ptr),
+                            reinterpret_cast<__gm__ ComputeT *>(A_ptr),
+                            reinterpret_cast<__gm__ ComputeT *>(minus_id_ptr), C,
+                            num_matrices, H,
+                            reinterpret_cast<__gm__ int32_t *>(cu_seqlens_ptr),
+                            1, reinterpret_cast<__gm__ ComputeT *>(kkt_ws_ptr),
+                            use_precomputed_m_neg);
+                    } else {
+                        mega_solve_tril<true, 3>(
+                            reinterpret_cast<__gm__ ComputeT *>(A_inv_ptr),
+                            reinterpret_cast<__gm__ ComputeT *>(A_ptr),
+                            reinterpret_cast<__gm__ ComputeT *>(minus_id_ptr), C,
+                            num_matrices, H,
+                            reinterpret_cast<__gm__ int32_t *>(cu_seqlens_ptr),
+                            1, reinterpret_cast<__gm__ ComputeT *>(kkt_ws_ptr),
+                            use_precomputed_m_neg);
+                    }
                 } else {
-                    mega_solve_tril<true, 3>(
+                    mega_solve_tril<false>(
                         reinterpret_cast<__gm__ ComputeT *>(A_inv_ptr),
                         reinterpret_cast<__gm__ ComputeT *>(A_ptr),
                         reinterpret_cast<__gm__ ComputeT *>(minus_id_ptr), C,
                         num_matrices, H,
-                        reinterpret_cast<__gm__ int32_t *>(cu_seqlens_ptr),
-                        1, reinterpret_cast<__gm__ ComputeT *>(kkt_ws_ptr),
+                        reinterpret_cast<__gm__ int32_t *>(cu_seqlens_ptr), 1,
+                        reinterpret_cast<__gm__ ComputeT *>(kkt_ws_ptr),
                         use_precomputed_m_neg);
                 }
             } else {
@@ -941,20 +977,10 @@ AICORE inline void mega_kernel_impl(GM_ADDR q_ptr, GM_ADDR k_ptr, GM_ADDR v_ptr,
                     reinterpret_cast<__gm__ ComputeT *>(kkt_ws_ptr),
                     use_precomputed_m_neg);
             }
-        } else {
-            mega_solve_tril<false>(
-                reinterpret_cast<__gm__ ComputeT *>(A_inv_ptr),
-                reinterpret_cast<__gm__ ComputeT *>(A_ptr),
-                reinterpret_cast<__gm__ ComputeT *>(minus_id_ptr), C,
-                num_matrices, H,
-                reinterpret_cast<__gm__ int32_t *>(cu_seqlens_ptr), 1,
-                reinterpret_cast<__gm__ ComputeT *>(kkt_ws_ptr),
-                use_precomputed_m_neg);
-        }
 #ifdef MEGA_CHUNK_GDN_BLOCKED_SOLVE
-    }
+        }
 #endif
-
+    }
 
     GDN_STAGE_SYNC();
 
