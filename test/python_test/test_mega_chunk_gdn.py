@@ -270,6 +270,26 @@ def test_mega_chunk_gdn_bf16_correlated_keys():
     _assert_close("mega_bf16_correlated_state", actual_state, expected_state)
 
 
+@pytest.mark.parametrize("tokens", [384, 2048])
+def test_mega_chunk_gdn_bf16_repeated_key_state(tokens):
+    # Reuse the same input prefix to catch drift after as few as three chunks.
+    rng = torch.Generator().manual_seed(71)
+    key_heads, value_heads, total = 4, 12, 2048
+    q = F.normalize(torch.randn((1, total, key_heads, CHUNK_SIZE), generator=rng), dim=-1)
+    k = F.normalize(torch.randn((1, 1, key_heads, CHUNK_SIZE), generator=rng), dim=-1).expand_as(q)
+    v = torch.randn((1, total, value_heads, CHUNK_SIZE), generator=rng) * 0.25
+    g = torch.rand((1, total, value_heads), generator=rng) * -0.001 - 0.001
+    beta = 0.985 - 0.01 * torch.rand(g.shape, generator=rng)
+    q, k, v, beta = (x[:, :tokens].to(torch.bfloat16).contiguous() for x in (q, k, v, beta))
+    g = g[:, :tokens].contiguous()
+    cu_list = [0, tokens]
+
+    actual, actual_state = _run_mega(q, k, v, g, beta, cu_list, output_final_state=True)
+    expected, expected_state = _native_reference(q, k, v, g, beta, cu_list, output_final_state=True)
+    _assert_close("mega_bf16_repeated_key_output", actual, expected)
+    _assert_close("mega_bf16_repeated_key_state", actual_state, expected_state)
+
+
 def test_mega_chunk_gdn_prefill_warmup_h4_hg2_smoke():
     total_tokens = 8192
     q, k, v, g, beta = _make_inputs(total_tokens, 4, 2, seed=3)

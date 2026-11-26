@@ -843,6 +843,11 @@ AICORE void chunk_h_kernel(
   const int32_t BSND_QKV_STRIDE = H * D;
   const int32_t BSND_K_STRIDE = Hg * D;
   constexpr int32_t DD = D * D;
+#if defined(GDN_A5_KERNEL)
+  constexpr bool ScaleValueForState = false;
+#else
+  constexpr bool ScaleValueForState = C == D && std::is_same_v<ComputeT, bfloat16_t>;
+#endif
 #if defined(GDN_A5_CUBE_KERNEL)
   // C310 exposes 128 KiB of L0C; 0x20000 is the first byte past it.  The two
   // GEMMs are separated by a Cube->Vector->Cube handshake, so reuse slot 0.
@@ -1161,7 +1166,7 @@ AICORE void chunk_h_kernel(
     const int64_t ws_kv_base = 3 * ws_field_span + ws_core_offset;
     // One per-core scratch region stores:
     //   WS_WS : ws = W_i @ S_i
-    //   WS_K  : k_tilde
+    //   WS_K  : decayed V for BF16 A2/A3, k_tilde otherwise
     //   WS_S  : running state S_i
     //   WS_KV : k_tilde^T @ v_i_new
 
@@ -1288,6 +1293,21 @@ AICORE void chunk_h_kernel(
         TSTORE(qs_global, qs_store);
       }
 
+      if constexpr (ScaleValueForState) {
+        // The keys are available while Vec prepares the decayed residual.
+        const int32_t rows = static_cast<int32_t>(valid);
+        GmShape2D k_shape(rows, D);
+        GmStride2D k_stride(BSND_K_STRIDE);
+        GmTensor2D<ComputeT> k_global(K_handle + (chunk_start * Hg + head_g) * D,
+                                     k_shape, k_stride);
+        DynMatL1<ComputeT, C, D> k_l1_load(rows, D);
+        TASSIGN(k_l1_load, (DD + C * D) * static_cast<int32_t>(sizeof(ComputeT)));
+        TLOAD(k_l1_load, k_global);
+        if (valid != C) {
+          TFILLPAD(k_l1_load, k_l1_load);
+        }
+      }
+
 #if defined(PTO_NPU_ARCH_A5)
       gdn_sync::Wait<PIPE_MTE2>(1);
 #else
@@ -1312,15 +1332,14 @@ AICORE void chunk_h_kernel(
              SINGLE_CACHE_LINE);
       }
 #endif
-      set_flag(PIPE_S, PIPE_MTE2, EVENT_ID0);
-      wait_flag(PIPE_S, PIPE_MTE2, EVENT_ID0);
       const int64_t v_offset =
           v_head_base + static_cast<int64_t>(ci) * v_chunk_stride;
-      {
+      if constexpr (!ScaleValueForState) {
+        set_flag(PIPE_S, PIPE_MTE2, EVENT_ID0);
+        wait_flag(PIPE_S, PIPE_MTE2, EVENT_ID0);
         GmShape2D k_shape(D, C);
         GmStride2D k_stride(C);
-        GmTensor2D<ComputeT> k_global(workspace_handle + ws_k_base, k_shape,
-                                  k_stride);
+        GmTensor2D<ComputeT> k_global(workspace_handle + ws_k_base, k_shape, k_stride);
         DynMatL1<ComputeT, D, C> k_l1_load(D, C);
         TASSIGN(k_l1_load, (DD + C * D) * static_cast<int32_t>(sizeof(ComputeT)));
         TLOAD(k_l1_load, k_global);
@@ -1342,15 +1361,16 @@ AICORE void chunk_h_kernel(
       set_flag(PIPE_S, PIPE_MTE2, EVENT_ID0);
       wait_flag(PIPE_S, PIPE_MTE2, EVENT_ID0);
       {
-        GmShape2D v_shape(static_cast<int32_t>(valid), D);
-        GmStride2D v_gm_stride(v_stride);
-        GmTensor2D<ComputeT> v_global(
-            V_handle + v_offset, v_shape, v_gm_stride);
-        DynMatL1<ComputeT, C, D> v_l1_load(static_cast<int32_t>(valid), D);
+        const int32_t rows = ScaleValueForState ? C : static_cast<int32_t>(valid);
+        auto *v_input = ScaleValueForState ? workspace_handle + ws_k_base : V_handle + v_offset;
+        GmShape2D v_shape(rows, D);
+        GmStride2D v_gm_stride(ScaleValueForState ? D : v_stride);
+        GmTensor2D<ComputeT> v_global(v_input, v_shape, v_gm_stride);
+        DynMatL1<ComputeT, C, D> v_l1_load(rows, D);
         TASSIGN(v_l1_load,
                 (DD + C * D + D * C) * static_cast<int32_t>(sizeof(ComputeT)));
         TLOAD(v_l1_load, v_global);
-        if (valid != C) {
+        if (rows != C) {
           TFILLPAD(v_l1_load, v_l1_load);
         }
       }
@@ -1368,7 +1388,7 @@ AICORE void chunk_h_kernel(
                                    kv_shape, kv_stride);
         DynAccTile<float, D, D> kv_store(D, D);
         TASSIGN(kv_store, SecondL0CAddr);
-        // Save kv = k_tilde^T @ v_i_new so Vec can finish the state update.
+        // Save the gated KV product so Vec can finish the state update.
         TSTORE(kv_global, kv_store);
       }
       ffts_cross_core_sync(PIPE_FIX, 1 | (2 << 4) | (2 << 8));
@@ -1635,51 +1655,53 @@ AICORE void chunk_h_kernel(
     int64_t chunk_start_0 = bos;
     int64_t valid0 = slen;
     if (valid0 > C) valid0 = C;
-    // Vec work is split by row stripe, not by individual token.  For the first
-    // chunk we compute exactly how many live rows belong to this sub-block's
-    // HalfC stripe so short tails do not overrun the packed BSND input.
-    int32_t valid_rows_0 =
-        static_cast<int32_t>(valid0 - static_cast<int64_t>(vid) * HalfC);
-    if (valid_rows_0 < 0) valid_rows_0 = 0;
-    if (valid_rows_0 > HalfC) valid_rows_0 = HalfC;
+    if constexpr (!ScaleValueForState) {
+      // Vec work is split by row stripe, not by individual token.  For the first
+      // chunk we compute exactly how many live rows belong to this sub-block's
+      // HalfC stripe so short tails do not overrun the packed BSND input.
+      int32_t valid_rows_0 =
+          static_cast<int32_t>(valid0 - static_cast<int64_t>(vid) * HalfC);
+      if (valid_rows_0 < 0) valid_rows_0 = 0;
+      if (valid_rows_0 > HalfC) valid_rows_0 = HalfC;
 
-    int64_t k_offset_0 =
-        (chunk_start_0 * Hg + head_g) * D + vid * HalfC * BSND_K_STRIDE;
+      int64_t k_offset_0 =
+          (chunk_start_0 * Hg + head_g) * D + vid * HalfC * BSND_K_STRIDE;
 #if defined(GDN_A5_KERNEL) && \
-    defined(MEGA_CHUNK_GDN_A5_ENTIRE_CACHE_DCCI)
-    // Initial K and G are consumed from the same completed frontend stage.
-    dcci((__gm__ void *)0, ENTIRE_DATA_CACHE);
+      defined(MEGA_CHUNK_GDN_A5_ENTIRE_CACHE_DCCI)
+      // Initial K and G are consumed from the same completed frontend stage.
+      dcci((__gm__ void *)0, ENTIRE_DATA_CACHE);
 #endif
-    if (valid_rows_0 > 0) {
+      if (valid_rows_0 > 0) {
 #if defined(GDN_A5_KERNEL) && \
-    !defined(MEGA_CHUNK_GDN_A5_ENTIRE_CACHE_DCCI)
-      // K only feeds the state update (final_state); a stale line here does
-      // not show up in the main output, so it must be invalidated explicitly.
-      for (int32_t row = 0; row < valid_rows_0; ++row) {
-        for (int32_t r = 0; r < D; r += 16) {
-          dcci(static_cast<__gm__ void *>(
-                   K_handle + k_offset_0 + row * BSND_K_STRIDE + r),
-               SINGLE_CACHE_LINE);
+      !defined(MEGA_CHUNK_GDN_A5_ENTIRE_CACHE_DCCI)
+        // K only feeds the state update (final_state); a stale line here does
+        // not show up in the main output, so it must be invalidated explicitly.
+        for (int32_t row = 0; row < valid_rows_0; ++row) {
+          for (int32_t r = 0; r < D; r += 16) {
+            dcci(static_cast<__gm__ void *>(
+                     K_handle + k_offset_0 + row * BSND_K_STRIDE + r),
+                 SINGLE_CACHE_LINE);
+          }
         }
-      }
 #endif
-      set_flag(PIPE_S, PIPE_MTE2, EVENT_ID0);
-      wait_flag(PIPE_S, PIPE_MTE2, EVENT_ID0);
-      GmShape2D k_shape(valid_rows_0, D);
-      GmStride2D k_stride(BSND_K_STRIDE);
-      GmTensor2D<ComputeT> k_global(K_handle + k_offset_0, k_shape, k_stride);
-      DynVecTile<ComputeT, HalfC, D, pto::PadValue::Zero> k_load(valid_rows_0, D);
-      TASSIGN(k_load, K_UB_HALF);
-      TLOAD(k_load, k_global);
-      if (valid_rows_0 != HalfC) {
-        TFILLPAD_INPLACE(k_ub_half, k_load);
+        set_flag(PIPE_S, PIPE_MTE2, EVENT_ID0);
+        wait_flag(PIPE_S, PIPE_MTE2, EVENT_ID0);
+        GmShape2D k_shape(valid_rows_0, D);
+        GmStride2D k_stride(BSND_K_STRIDE);
+        GmTensor2D<ComputeT> k_global(K_handle + k_offset_0, k_shape, k_stride);
+        DynVecTile<ComputeT, HalfC, D, pto::PadValue::Zero> k_load(valid_rows_0, D);
+        TASSIGN(k_load, K_UB_HALF);
+        TLOAD(k_load, k_global);
+        if (valid_rows_0 != HalfC) {
+          TFILLPAD_INPLACE(k_ub_half, k_load);
+        }
+      } else {
+        // Empty stripe (typically vid=1 on a very short tail chunk): synthesize
+        // a zero tile so later full-width vector math and workspace stores still
+        // observe proper padding semantics.
+        TEXPANDS(k_ub, 0.0f);
+        TCVT(k_ub_half, k_ub, pto::RoundMode::CAST_NONE);
       }
-    } else {
-      // Empty stripe (typically vid=1 on a very short tail chunk): synthesize
-      // a zero tile so later full-width vector math and workspace stores still
-      // observe proper padding semantics.
-      TEXPANDS(k_ub, 0.0f);
-      TCVT(k_ub_half, k_ub, pto::RoundMode::CAST_NONE);
     }
 
     {
@@ -1756,7 +1778,9 @@ AICORE void chunk_h_kernel(
         TCVT(u_ub_half, u_ub, pto::RoundMode::CAST_NONE);
       }
 
-      TCVT(k_ub, k_ub_half, pto::RoundMode::CAST_NONE);
+      if constexpr (!ScaleValueForState) {
+        TCVT(k_ub, k_ub_half, pto::RoundMode::CAST_NONE);
+      }
 
       TileUbDataND<float, 1, 64, 1, 64> g_ub_temp;
       TASSIGN(g_ub_temp, G_UB + vid * 64 * sizeof(float));
@@ -1787,15 +1811,15 @@ AICORE void chunk_h_kernel(
       TileUbDataDN<float, HalfC, 1, HalfC, 1> coeff_col_ub;
       TASSIGN(coeff_col_ub, COEFF_UB);
       TileUbDataND<float, HalfC, D, HalfC, D> coeff_2d_ub;
-      TASSIGN(coeff_2d_ub, U_UB);
-      // Broadcast one decay scalar per token row across the D feature columns:
-      //   coeff_2d[row, :] = coeff[row]
+      // The alternate state tile is idle in this single-head loop.
+      TASSIGN(coeff_2d_ub, ScaleValueForState ? S_ALT_UB : U_UB);
       TROWEXPAND(coeff_2d_ub, coeff_col_ub);
-      pipe_barrier(PIPE_V);
-      // `k_ub` now holds k_tilde = exp(g_last - g_i) * K_i.
-      TMUL(k_ub, k_ub, coeff_2d_ub);
-      pipe_barrier(PIPE_V);
-      TCVT(k_ub_half, k_ub, pto::RoundMode::CAST_NONE);
+      if constexpr (!ScaleValueForState) {
+        pipe_barrier(PIPE_V);
+        TMUL(k_ub, k_ub, coeff_2d_ub);
+        pipe_barrier(PIPE_V);
+        TCVT(k_ub_half, k_ub, pto::RoundMode::CAST_NONE);
+      }
       TCVT(u_ub, u_ub_half, pto::RoundMode::CAST_NONE);
 
       wait_flag_dev(0);
@@ -1849,6 +1873,14 @@ AICORE void chunk_h_kernel(
       }
       pipe_barrier(PIPE_V);
       TCVT(u_ub_half, u_ub, pto::RoundMode::CAST_NONE);
+      if constexpr (ScaleValueForState) {
+        // (decay * K)^T @ V_new = K^T @ (decay * V_new). Keep the original
+        // BF16 keys so scaling cannot rotate nearly collinear key vectors.
+        // V_handle still receives the unscaled residual for the output stage.
+        TMUL(u_ub, u_ub, coeff_2d_ub);
+        pipe_barrier(PIPE_V);
+        TCVT(k_ub_half, u_ub, pto::RoundMode::CAST_NONE);
+      }
 
       set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
       wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
@@ -1866,8 +1898,7 @@ AICORE void chunk_h_kernel(
         TSTORE(v_global, v_store);
       }
 
-      // Spill both V_i_new and k_i_tilde so the Cube stage can form
-      // k_i_tilde^T @ V_i_new for this chunk.
+      // Publish the decayed operand for the Cube state update.
       {
         GmShape2D k_shape(HalfC, D);
         GmStride2D k_stride(D);
@@ -1922,47 +1953,49 @@ AICORE void chunk_h_kernel(
         int64_t next_start = bos + static_cast<int64_t>(ci + 1) * C;
         int64_t next_valid = slen - static_cast<int64_t>(ci + 1) * C;
         if (next_valid > C) next_valid = C;
-        int32_t next_valid_rows = static_cast<int32_t>(
-            next_valid - static_cast<int64_t>(vid) * HalfC);
-        if (next_valid_rows < 0) next_valid_rows = 0;
-        if (next_valid_rows > HalfC) next_valid_rows = HalfC;
+        if constexpr (!ScaleValueForState) {
+          int32_t next_valid_rows = static_cast<int32_t>(
+              next_valid - static_cast<int64_t>(vid) * HalfC);
+          if (next_valid_rows < 0) next_valid_rows = 0;
+          if (next_valid_rows > HalfC) next_valid_rows = HalfC;
 
-        int64_t nk_off =
-            (next_start * Hg + head_g) * D + vid * HalfC * BSND_K_STRIDE;
+          int64_t nk_off =
+              (next_start * Hg + head_g) * D + vid * HalfC * BSND_K_STRIDE;
 #if defined(GDN_A5_KERNEL) && \
-    defined(MEGA_CHUNK_GDN_A5_ENTIRE_CACHE_DCCI)
-        dcci((__gm__ void *)0, ENTIRE_DATA_CACHE);
+      defined(MEGA_CHUNK_GDN_A5_ENTIRE_CACHE_DCCI)
+          dcci((__gm__ void *)0, ENTIRE_DATA_CACHE);
 #endif
-        if (next_valid_rows > 0) {
+          if (next_valid_rows > 0) {
 #if defined(GDN_A5_KERNEL) && \
-    !defined(MEGA_CHUNK_GDN_A5_ENTIRE_CACHE_DCCI)
-          // Same stale-line invalidation for the prefetched K rows.
-          for (int32_t row = 0; row < next_valid_rows; ++row) {
-            for (int32_t r = 0; r < D; r += 16) {
-              dcci(static_cast<__gm__ void *>(
-                       K_handle + nk_off + row * BSND_K_STRIDE + r),
-                   SINGLE_CACHE_LINE);
+      !defined(MEGA_CHUNK_GDN_A5_ENTIRE_CACHE_DCCI)
+            // Same stale-line invalidation for the prefetched K rows.
+            for (int32_t row = 0; row < next_valid_rows; ++row) {
+              for (int32_t r = 0; r < D; r += 16) {
+                dcci(static_cast<__gm__ void *>(
+                         K_handle + nk_off + row * BSND_K_STRIDE + r),
+                     SINGLE_CACHE_LINE);
+              }
             }
-          }
 #endif
-          set_flag(PIPE_S, PIPE_MTE2, EVENT_ID0);
-          wait_flag(PIPE_S, PIPE_MTE2, EVENT_ID0);
-          GmShape2D k_shape(next_valid_rows, D);
-          GmStride2D k_stride(BSND_K_STRIDE);
-          GmTensor2D<ComputeT> k_global(K_handle + nk_off, k_shape, k_stride);
-          DynVecTile<ComputeT, HalfC, D, pto::PadValue::Zero> k_load(
-              next_valid_rows, D);
-          TASSIGN(k_load, K_UB_HALF);
-          TLOAD(k_load, k_global);
-          if (next_valid_rows != HalfC) {
-            TFILLPAD_INPLACE(k_ub_half, k_load);
+            set_flag(PIPE_S, PIPE_MTE2, EVENT_ID0);
+            wait_flag(PIPE_S, PIPE_MTE2, EVENT_ID0);
+            GmShape2D k_shape(next_valid_rows, D);
+            GmStride2D k_stride(BSND_K_STRIDE);
+            GmTensor2D<ComputeT> k_global(K_handle + nk_off, k_shape, k_stride);
+            DynVecTile<ComputeT, HalfC, D, pto::PadValue::Zero> k_load(
+                next_valid_rows, D);
+            TASSIGN(k_load, K_UB_HALF);
+            TLOAD(k_load, k_global);
+            if (next_valid_rows != HalfC) {
+              TFILLPAD_INPLACE(k_ub_half, k_load);
+            }
+          } else {
+            // Same tail-safe zero materialization for the prefetch path: the next
+            // chunk may have no rows in this stripe even though the other stripe
+            // is still active.
+            TEXPANDS(k_ub, 0.0f);
+            TCVT(k_ub_half, k_ub, pto::RoundMode::CAST_NONE);
           }
-        } else {
-          // Same tail-safe zero materialization for the prefetch path: the next
-          // chunk may have no rows in this stripe even though the other stripe
-          // is still active.
-          TEXPANDS(k_ub, 0.0f);
-          TCVT(k_ub_half, k_ub, pto::RoundMode::CAST_NONE);
         }
 
         {
